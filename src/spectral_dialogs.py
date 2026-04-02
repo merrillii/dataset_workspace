@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -33,9 +34,13 @@ from .spectral_pipeline import SpectrumRef
 
 _SETTINGS_CONVERT_ABS_AU_GROUP = "ConvertToAbsAu"
 _SETTINGS_MODEL_PATH = "model_path"
+_SETTINGS_USE_PROTEIN_MODEL = "use_protein_model"
 _SETTINGS_WATER_CSV_PATH = "water_csv_path"
 _SETTINGS_WATER_X_COL = "water_x_column"
 _SETTINGS_WATER_Y_COL = "water_y_column"
+
+# QComboBox userData: omit protein library; fit uses water (and buffer) only.
+MODEL_COMBO_NO_PROTEIN = "no_protein"
 
 
 class SubtractOrderDialog(QDialog):
@@ -542,9 +547,21 @@ class NormalizeDialog(QDialog):
 
 
 class BaselineDialog(QDialog):
-    def __init__(self, parent=None) -> None:
+    def __init__(
+        self,
+        parent=None,
+        *,
+        spectrum_x_start: float | None = None,
+        spectrum_x_end: float | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Baseline")
+        self.resize(440, 420)
+
+        x0 = 0.0 if spectrum_x_start is None else float(spectrum_x_start)
+        x1 = 1.0 if spectrum_x_end is None else float(spectrum_x_end)
+        self._new_region_x_lo = min(x0, x1)
+        self._new_region_x_hi = max(x0, x1)
 
         self._method = QComboBox()
         self._method.addItem("Polynomial fit", "polynomial")
@@ -554,19 +571,32 @@ class BaselineDialog(QDialog):
         self._degree.setRange(0, 15)
         self._degree.setValue(2)
 
-        self._use_lo = QCheckBox("Fit x ≥")
-        self._xfit_min = QDoubleSpinBox()
-        self._xfit_min.setDecimals(6)
-        self._xfit_min.setRange(-1e12, 1e12)
-        self._xfit_min.setEnabled(False)
-        self._use_lo.toggled.connect(self._xfit_min.setEnabled)
+        self._regions_box = QGroupBox("Polynomial fit x regions")
+        regions_hint = QLabel(
+            "Leave the table empty to use all points. Add one or more rows for disjoint "
+            "intervals (e.g. left and right wings, excluding a central band)."
+        )
+        regions_hint.setWordWrap(True)
 
-        self._use_hi = QCheckBox("Fit x ≤")
-        self._xfit_max = QDoubleSpinBox()
-        self._xfit_max.setDecimals(6)
-        self._xfit_max.setRange(-1e12, 1e12)
-        self._xfit_max.setEnabled(False)
-        self._use_hi.toggled.connect(self._xfit_max.setEnabled)
+        self._regions_table = QTableWidget(0, 2)
+        self._regions_table.setHorizontalHeaderLabels(["x min", "x max"])
+        self._regions_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._regions_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._regions_table.setMaximumHeight(160)
+
+        add_btn = QPushButton("Add region")
+        add_btn.clicked.connect(self._add_region_row)
+        rem_btn = QPushButton("Remove selected")
+        rem_btn.clicked.connect(self._remove_selected_regions)
+        reg_btns = QHBoxLayout()
+        reg_btns.addWidget(add_btn)
+        reg_btns.addWidget(rem_btn)
+        reg_btns.addStretch(1)
+
+        regions_lay = QVBoxLayout(self._regions_box)
+        regions_lay.addWidget(regions_hint)
+        regions_lay.addWidget(self._regions_table)
+        regions_lay.addLayout(reg_btns)
 
         self._als_lam = QDoubleSpinBox()
         self._als_lam.setDecimals(2)
@@ -585,14 +615,7 @@ class BaselineDialog(QDialog):
         form = QFormLayout()
         form.addRow("Method:", self._method)
         form.addRow("Polynomial degree:", self._degree)
-        row_lo = QHBoxLayout()
-        row_lo.addWidget(self._use_lo)
-        row_lo.addWidget(self._xfit_min, stretch=1)
-        form.addRow(row_lo)
-        row_hi = QHBoxLayout()
-        row_hi.addWidget(self._use_hi)
-        row_hi.addWidget(self._xfit_max, stretch=1)
-        form.addRow(row_hi)
+        form.addRow(self._regions_box)
         form.addRow("ALS λ (smoothness):", self._als_lam)
         form.addRow("ALS p (asymmetry):", self._als_p)
         form.addRow("ALS iterations:", self._als_iter)
@@ -610,21 +633,51 @@ class BaselineDialog(QDialog):
         self._method.currentIndexChanged.connect(self._sync_fields)
         self._sync_fields()
 
+    def _new_region_spin(self) -> QDoubleSpinBox:
+        sb = QDoubleSpinBox()
+        sb.setDecimals(6)
+        sb.setRange(-1e12, 1e12)
+        return sb
+
+    def _add_region_row(self) -> None:
+        r = self._regions_table.rowCount()
+        self._regions_table.insertRow(r)
+        lo = self._new_region_spin()
+        hi = self._new_region_spin()
+        lo.setValue(self._new_region_x_lo)
+        hi.setValue(self._new_region_x_hi)
+        self._regions_table.setCellWidget(r, 0, lo)
+        self._regions_table.setCellWidget(r, 1, hi)
+
+    def _remove_selected_regions(self) -> None:
+        rows = sorted({idx.row() for idx in self._regions_table.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self._regions_table.removeRow(r)
+
     def _sync_fields(self) -> None:
         poly = self._method.currentData() == "polynomial"
         self._degree.setEnabled(poly)
-        self._xfit_min.setEnabled(poly)
-        self._xfit_max.setEnabled(poly)
+        self._regions_box.setEnabled(poly)
         self._als_lam.setEnabled(not poly)
         self._als_p.setEnabled(not poly)
         self._als_iter.setEnabled(not poly)
+
+    def _collect_fit_regions(self) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []
+        for r in range(self._regions_table.rowCount()):
+            w0 = self._regions_table.cellWidget(r, 0)
+            w1 = self._regions_table.cellWidget(r, 1)
+            if not isinstance(w0, QDoubleSpinBox) or not isinstance(w1, QDoubleSpinBox):
+                continue
+            lo, hi = float(w0.value()), float(w1.value())
+            out.append((min(lo, hi), max(lo, hi)))
+        return out
 
     def params(self) -> dict:
         return {
             "method": self._method.currentData(),
             "degree": int(self._degree.value()),
-            "x_fit_min": float(self._xfit_min.value()) if self._use_lo.isChecked() else None,
-            "x_fit_max": float(self._xfit_max.value()) if self._use_hi.isChecked() else None,
+            "x_fit_regions": self._collect_fit_regions(),
             "als_lambda": float(self._als_lam.value()),
             "als_p": float(self._als_p.value()),
             "als_iterations": int(self._als_iter.value()),
@@ -692,9 +745,16 @@ class ConvertToAbsAuDialog(QDialog):
 
         model_box = QGroupBox("Model spectrum (library AbsCoeff)")
         model_lay = QVBoxLayout(model_box)
+        model_lay.addWidget(
+            QLabel(
+                "Optional: choose “No protein model” to fit only the water (and buffer) forward "
+                "model to the WW-corrected spectrum, then apply §7 scaling to that curve."
+            )
+        )
         row_m = QHBoxLayout()
         self._model_combo = QComboBox()
         self._model_combo.addItem("— Select from library —", "")
+        self._model_combo.addItem("(No protein model — water-only fit)", MODEL_COMBO_NO_PROTEIN)
         for e in load_model_entries(self._settings):
             fp = e.get("file_path", "")
             if not fp:
@@ -817,21 +877,32 @@ class ConvertToAbsAuDialog(QDialog):
         s = self._settings
         s.beginGroup(_SETTINGS_CONVERT_ABS_AU_GROUP)
         model = s.value(_SETTINGS_MODEL_PATH, "", type=str)
+        use_prot = s.value(_SETTINGS_USE_PROTEIN_MODEL, True)
         water = s.value(_SETTINGS_WATER_CSV_PATH, "", type=str)
         wx = s.value(_SETTINGS_WATER_X_COL, "", type=str)
         wy = s.value(_SETTINGS_WATER_Y_COL, "", type=str)
         s.endGroup()
+        if isinstance(use_prot, str):
+            use_prot = use_prot.lower() in ("1", "true", "yes")
+        elif not isinstance(use_prot, bool):
+            use_prot = bool(use_prot)
 
-        if model and Path(model).is_file():
-            self._model_combo.blockSignals(True)
+        self._model_combo.blockSignals(True)
+        if not use_prot:
+            for i in range(self._model_combo.count()):
+                if self._model_combo.itemData(i) == MODEL_COMBO_NO_PROTEIN:
+                    self._model_combo.setCurrentIndex(i)
+                    break
+            self._model_path.clear()
+        elif model and Path(model).is_file():
             idx = 0
             for i in range(1, self._model_combo.count()):
                 if self._model_combo.itemData(i) == model:
                     idx = i
                     break
             self._model_combo.setCurrentIndex(idx)
-            self._model_combo.blockSignals(False)
             self._model_path.setText(model)
+        self._model_combo.blockSignals(False)
 
         if water and Path(water).is_file():
             self._water_path.setText(water)
@@ -845,7 +916,11 @@ class ConvertToAbsAuDialog(QDialog):
             return
         s = self._settings
         s.beginGroup(_SETTINGS_CONVERT_ABS_AU_GROUP)
-        s.setValue(_SETTINGS_MODEL_PATH, self._model_path.text().strip())
+        s.setValue(_SETTINGS_USE_PROTEIN_MODEL, self.use_protein_model)
+        s.setValue(
+            _SETTINGS_MODEL_PATH,
+            self._model_path.text().strip() if self.use_protein_model else "",
+        )
         s.setValue(_SETTINGS_WATER_CSV_PATH, self._water_path.text().strip())
         s.setValue(_SETTINGS_WATER_X_COL, self._water_x_col.text().strip())
         s.setValue(_SETTINGS_WATER_Y_COL, self._water_y_col.text().strip())
@@ -853,7 +928,9 @@ class ConvertToAbsAuDialog(QDialog):
 
     def _on_model_combo(self) -> None:
         path = self._model_combo.currentData()
-        if path:
+        if path == MODEL_COMBO_NO_PROTEIN:
+            self._model_path.clear()
+        elif path:
             self._model_path.setText(str(path))
 
     def _browse_model(self) -> None:
@@ -889,10 +966,11 @@ class ConvertToAbsAuDialog(QDialog):
         if bw_i is not None and bw_i == ww_i:
             QMessageBox.warning(self, "Convert to Abs AU", "Buffer–water must differ from water–water.")
             return
-        mp = self._model_path.text().strip()
-        if not mp or not Path(mp).is_file():
-            QMessageBox.warning(self, "Convert to Abs AU", "Choose a valid model spectrum file.")
-            return
+        if self.use_protein_model:
+            mp = self._model_path.text().strip()
+            if not mp or not Path(mp).is_file():
+                QMessageBox.warning(self, "Convert to Abs AU", "Choose a valid model spectrum file.")
+                return
         wp = self._water_path.text().strip()
         if not wp or not Path(wp).is_file():
             QMessageBox.warning(self, "Convert to Abs AU", "Choose a valid water coefficient CSV.")
@@ -939,6 +1017,10 @@ class ConvertToAbsAuDialog(QDialog):
     @property
     def pathlength_um(self) -> float:
         return float(self._pathlen.value())
+
+    @property
+    def use_protein_model(self) -> bool:
+        return self._model_combo.currentData() != MODEL_COMBO_NO_PROTEIN
 
     @property
     def model_path(self) -> str:

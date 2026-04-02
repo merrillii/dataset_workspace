@@ -103,6 +103,32 @@ def test_workspace_round_trip_arrays_and_manifest(tmp_path: Path) -> None:
     np.testing.assert_allclose(s1.cached_series[1][1], y1, rtol=0, atol=1e-12)
 
 
+def test_workspace_round_trip_find_peak_annotations(tmp_path: Path) -> None:
+    inner = tmp_path / "agg_fp.zip"
+    _empty_aggregate_zip(inner)
+    ps = PipelineState()
+    ps.active_step_index = 0
+    fp = [
+        {
+            "spectrum_label": "trace A",
+            "peaks": [[1650.5, 0.042, 12.3], [1701.0, 0.021, 8.0]],
+        }
+    ]
+    bundle = tmp_path / "with_peaks.dsw"
+    save_workspace_bundle(
+        bundle,
+        archive_path=inner,
+        pipeline=ps,
+        original_tree_check_state={},
+        find_peak_annotations=fp,
+    )
+    with zipfile.ZipFile(bundle, "r") as zf:
+        man = json.loads(zf.open(MANIFEST_NAME).read().decode())
+    assert man["find_peak_annotations"] == fp
+    loaded = load_workspace_bundle(bundle)
+    assert loaded.find_peak_annotations == fp
+
+
 def test_workspace_original_only_no_arrays_npz(tmp_path: Path) -> None:
     inner = tmp_path / "only.zip"
     _empty_aggregate_zip(inner)

@@ -11,6 +11,7 @@ from src.spectral_pipeline import (
     SpectralPipelineError,
     op_average,
     op_average_one_or_many,
+    op_stddev,
     op_baseline,
     op_abs,
     op_derivative,
@@ -176,6 +177,14 @@ def test_op_average():
     np.testing.assert_allclose(ym, np.full_like(xo, 2.0), rtol=0, atol=1e-9)
 
 
+def test_op_stddev():
+    x = np.linspace(0, 1, 30)
+    y1 = np.ones_like(x)
+    y2 = np.full_like(x, 3.0)
+    xo, ys = op_stddev([(x, y1), (x, y2)])
+    np.testing.assert_allclose(ys, np.full_like(xo, 1.0), rtol=0, atol=1e-9)
+
+
 def test_op_average_one_or_many_single():
     x = np.linspace(0, 1, 10)
     y = np.sin(x)
@@ -258,3 +267,30 @@ def test_op_baseline_polynomial():
     y = baseline + 0.01 * np.sin(50 * x)
     _, yc = op_baseline(x, y, method="polynomial", degree=2)
     assert np.std(yc) < np.std(y)
+
+
+def test_op_baseline_polynomial_disjoint_regions():
+    """Fit linear baseline using only left and right x windows; middle excluded."""
+    x = np.linspace(0, 1, 201)
+    y = 1.0 + 2.0 * x
+    _, yc = op_baseline(
+        x,
+        y,
+        method="polynomial",
+        degree=1,
+        x_fit_regions=[(0.0, 0.35), (0.65, 1.0)],
+    )
+    np.testing.assert_allclose(yc, 0.0, atol=1e-9)
+
+
+def test_op_baseline_polynomial_regions_reverse_order_ok():
+    x = np.array([0.0, 0.5, 1.0])
+    y = np.array([0.0, 1.0, 2.0])
+    _, yc = op_baseline(
+        x,
+        y,
+        method="polynomial",
+        degree=1,
+        x_fit_regions=[(1.0, 0.0)],
+    )
+    np.testing.assert_allclose(yc, 0.0, atol=1e-9)

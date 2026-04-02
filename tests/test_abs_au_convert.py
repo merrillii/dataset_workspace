@@ -9,7 +9,9 @@ import numpy as np
 import pytest
 
 from src.abs_au_convert import (
+    abs_au_normalize_corrected_differential,
     absolute_absorbance_sample,
+    align_for_abs_au_fit,
     create_test_spectrum,
     grid_search_cf_df,
     load_model_rp_json,
@@ -148,6 +150,68 @@ def test_load_water_coeff_csv_bom_and_case_insensitive_header(tmp_path: Path):
     x, y = load_water_coeff_csv(p, "lambda [um]", "ABS COEFF [1/M]")
     np.testing.assert_allclose(x, [1000.0, 1250.0])
     np.testing.assert_allclose(y, [2.0, 8.0])
+
+
+def test_align_no_protein_library_zeros_lib_matches_water():
+    """Without a protein library, lib_y is zero on the water-aligned grid."""
+    x = np.linspace(1600.0, 1700.0, 24)
+    rng = np.random.default_rng(0)
+    sb_y = rng.random(x.size)
+    ww_y = rng.random(x.size)
+    wat_x = x + 0.5
+    wat_y = 0.01 * np.ones_like(wat_x)
+    xa, sb_c, lib_y, wat_o, bw = align_for_abs_au_fit(
+        x,
+        sb_y,
+        x,
+        ww_y,
+        wat_x,
+        wat_y,
+        use_protein_library=False,
+    )
+    assert bw is None
+    assert lib_y.shape == wat_o.shape == sb_c.shape == xa.shape
+    np.testing.assert_allclose(lib_y, 0.0, atol=0.0)
+
+
+def test_abs_au_normalize_corrected_differential_matches_section7_on_vector():
+    y = np.array([1.0, 2.0])
+    cf, pl = 1000.0, 23.0
+    out = abs_au_normalize_corrected_differential(
+        y, concentration_best=cf, pathlength_um=pl
+    )
+    expect = normalize_abs_au_redshift_section7(
+        np.asarray(y, dtype=np.float64),
+        concentration_best=cf,
+        pathlength_um=pl,
+    )
+    np.testing.assert_allclose(out, expect)
+
+
+def test_grid_search_zero_library_is_water_only_model():
+    """Forward model with zero lib matches -buffer term only."""
+    n = 40
+    x = np.linspace(1600.0, 1650.0, n)
+    lib = np.zeros(n)
+    wat = 0.08 * np.ones(n)
+    cf, df = 900.0, 0.65
+    pl = 20.0
+    target = create_test_spectrum(lib, wat, pathlength_um=pl, cf=cf, df=df)
+    best_cf, best_df, err = grid_search_cf_df(
+        target,
+        lib,
+        wat,
+        pathlength_um=pl,
+        nominal_concentration=cf,
+        nominal_displacement=df,
+        conc_range_percent=8.0,
+        displ_range_percent=8.0,
+        cf_iterations=50,
+        df_iterations=50,
+    )
+    assert err < 1e-15
+    assert abs(best_cf - cf) < 0.02
+    assert abs(best_df - df) < 0.02
 
 
 def test_resample_align_matches_create_test_spectrum_length():

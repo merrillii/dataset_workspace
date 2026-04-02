@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 
 # Immediate dataset folders: _SB.00002, _WW.01, etc.
@@ -35,6 +37,8 @@ class DatasetNode:
     folder_name: str
     display_label: str
     replicates: list[ReplicateNode] = field(default_factory=list)
+    #: Parsed ``cproperties.json`` when present in the zip (UTF-8 JSON object).
+    cproperties: dict[str, Any] | None = None
 
 
 @dataclass
@@ -59,6 +63,30 @@ def _dataset_display_label(folder_name: str) -> str:
     return f"{kind} ({folder_name})"
 
 
+def _read_cproperties_json(zf: zipfile.ZipFile, inner_path: str) -> dict[str, Any] | None:
+    try:
+        with zf.open(inner_path) as f:
+            raw = f.read()
+        data = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {str(k): v for k, v in data.items()}
+
+
+def inlet1_name_from_cproperties(cprops: dict[str, Any] | None) -> str:
+    """Human-readable sample name from ``Inlet1Name`` when present."""
+    if not cprops:
+        return ""
+    v = cprops.get("Inlet1Name")
+    if isinstance(v, str):
+        return v
+    if v is None:
+        return ""
+    return str(v)
+
+
 def build_aggregate_catalog(zip_path: Path) -> AggregateArchive:
     """Parse ``namelist()`` and return structured nodes (no full extraction)."""
     path = Path(zip_path).resolve()
@@ -67,28 +95,35 @@ def build_aggregate_catalog(zip_path: Path) -> AggregateArchive:
     with zipfile.ZipFile(path, "r") as zf:
         names = {_normalize_member(n) for n in zf.namelist() if n.strip()}
 
-    # Top-level directory names (first path segment).
-    top_dirs: set[str] = set()
-    for n in names:
-        if "/" not in n:
-            continue
-        first = n.split("/", 1)[0]
-        if first:
-            top_dirs.add(first)
+        # Top-level directory names (first path segment).
+        top_dirs: set[str] = set()
+        for n in names:
+            if "/" not in n:
+                continue
+            first = n.split("/", 1)[0]
+            if first:
+                top_dirs.add(first)
 
-    datasets: list[DatasetNode] = []
-    for folder in sorted(top_dirs):
-        if not _DATASET_DIR_RE.match(folder):
-            continue
-        replicates = _find_replicates(names, folder)
-        if replicates:
-            datasets.append(
-                DatasetNode(
-                    folder_name=folder,
-                    display_label=_dataset_display_label(folder),
-                    replicates=replicates,
+        datasets: list[DatasetNode] = []
+        for folder in sorted(top_dirs):
+            if not _DATASET_DIR_RE.match(folder):
+                continue
+            replicates = _find_replicates(names, folder)
+            if replicates:
+                cprop_path = f"{folder}/cproperties.json"
+                cprops = (
+                    _read_cproperties_json(zf, cprop_path)
+                    if cprop_path in names
+                    else None
                 )
-            )
+                datasets.append(
+                    DatasetNode(
+                        folder_name=folder,
+                        display_label=_dataset_display_label(folder),
+                        replicates=replicates,
+                        cproperties=cprops,
+                    )
+                )
 
     return AggregateArchive(path=path, root_display_name=root_display, datasets=datasets)
 

@@ -6,10 +6,13 @@ as ``CaDiffAUQuadCorrected`` vs ``WavelengthRead`` from slim HDF5 (analogous to 
 notebook CSV column ``CA DNC Quad Corr Diff AU (mean)``).
 
 After fitting cf/df, the pipeline forms the same *forward-model* sample term
-``library × pathlength × (cf/1000)`` on the aligned grid, then applies RedShift
+``library × pathlength × (cf/1000)`` on the aligned grid (or zero library when no
+protein model is used—fit is water/buffer only), then applies RedShift
 *DataAnalysisProcessing* §7 normalizations when enabled: divide by ``(1e-3 × C_best)``
 (normalize to concentration / “100 %”) and divide by instrument pathlength in µm
 (normalize to 1 µm), matching the document order (concentration first, then pathlength).
+With no protein model, the fitted curve is still ``sb_ww_corr`` vs. the water-only forward
+model; §7 scaling is applied to that corrected differential spectrum so units stay comparable.
 """
 
 from __future__ import annotations
@@ -260,6 +263,27 @@ def absolute_absorbance_sample(
     return lib * pl * cf_eff
 
 
+def abs_au_normalize_corrected_differential(
+    sb_ww_corr: np.ndarray,
+    *,
+    concentration_best: float,
+    pathlength_um: float,
+    normalize_to_concentration: bool = True,
+    normalize_to_1um_pathlength: bool = True,
+) -> np.ndarray:
+    """
+    Apply §7 scaling to the WW-corrected differential spectrum when no protein library
+    is used (no ``library × pathlength × (cf/1000)`` sample term to normalize).
+    """
+    return normalize_abs_au_redshift_section7(
+        np.asarray(sb_ww_corr, dtype=np.float64),
+        concentration_best=concentration_best,
+        pathlength_um=pathlength_um,
+        normalize_to_concentration=normalize_to_concentration,
+        normalize_to_1um_pathlength=normalize_to_1um_pathlength,
+    )
+
+
 def normalize_abs_au_redshift_section7(
     absolute_au_y: np.ndarray,
     *,
@@ -365,12 +389,14 @@ def align_for_abs_au_fit(
     y_sb: np.ndarray,
     x_ww: np.ndarray,
     y_ww: np.ndarray,
-    x_lib: np.ndarray,
-    y_lib: np.ndarray,
     x_wat: np.ndarray,
     y_wat: np.ndarray,
+    x_lib: np.ndarray | None = None,
+    y_lib: np.ndarray | None = None,
     x_bw: np.ndarray | None = None,
     y_bw: np.ndarray | None = None,
+    *,
+    use_protein_library: bool = True,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -381,18 +407,20 @@ def align_for_abs_au_fit(
     """
     Build sb_ww_corr and align library + water (+ optional bw_ww_corr) to a common grid.
 
+    When *use_protein_library* is false, the protein library is omitted from resampling;
+    *lib_y* is returned as zeros matching *water_y* so ``create_test_spectrum`` uses
+    only the water (and optional buffer) branch of the forward model.
+
     Returns
     -------
     x_out, sb_ww_corr, library_y, water_y, bw_ww_corr_or_none
     """
+    if use_protein_library:
+        if x_lib is None or y_lib is None:
+            raise AbsAuConvertError("Protein library x/y are required when use_protein_library is true.")
     x0, ys0 = resample_align([(x_sb, y_sb), (x_ww, y_ww)])
     sb_ww = -ys0[0] + ys0[1]
 
-    pairs: list[tuple[np.ndarray, np.ndarray]] = [
-        (x0, sb_ww),
-        (x_lib, y_lib),
-        (x_wat, y_wat),
-    ]
     bw_ww: np.ndarray | None = None
     if x_bw is not None and y_bw is not None:
         x1, ys1 = resample_align([(x0, sb_ww), (x_bw, y_bw), (x_ww, y_ww)])
@@ -400,7 +428,22 @@ def align_for_abs_au_fit(
         bw_aligned = ys1[1]
         ww_aligned = ys1[2]
         bw_ww = -bw_aligned + ww_aligned
-        pairs = [(x1, sb_ww), (x_lib, y_lib), (x_wat, y_wat), (x1, bw_ww)]
+        x_grid = x1
+    else:
+        x_grid = x0
+
+    if use_protein_library:
+        pairs = [
+            (x_grid, sb_ww),
+            (x_lib, y_lib),
+            (x_wat, y_wat),
+        ]
+        if bw_ww is not None:
+            pairs.append((x_grid, bw_ww))
+    else:
+        pairs = [(x_grid, sb_ww), (x_wat, y_wat)]
+        if bw_ww is not None:
+            pairs.append((x_grid, bw_ww))
 
     try:
         xa, ylist = resample_align(pairs)
@@ -408,9 +451,12 @@ def align_for_abs_au_fit(
         raise AbsAuConvertError(str(e)) from e
 
     sb_ww_corr = ylist[0]
-    lib_y = ylist[1]
-    wat_y = ylist[2]
-    bw_out: np.ndarray | None = None
-    if len(ylist) > 3:
-        bw_out = ylist[3]
+    if use_protein_library:
+        lib_y = ylist[1]
+        wat_y = ylist[2]
+        bw_out: np.ndarray | None = ylist[3] if len(ylist) > 3 else None
+    else:
+        wat_y = ylist[1]
+        lib_y = np.zeros_like(wat_y, dtype=np.float64)
+        bw_out = ylist[2] if len(ylist) > 2 else None
     return xa, sb_ww_corr, lib_y, wat_y, bw_out

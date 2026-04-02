@@ -22,6 +22,7 @@ OPERATION_ABS = "abs"
 OPERATION_NORMALIZE = "normalize"
 OPERATION_BASELINE = "baseline"
 OPERATION_AVERAGE = "average"
+OPERATION_STDDEV = "stddev"
 OPERATION_AVERAGE_REPLICATES = "average_replicates"
 OPERATION_CONVERT_ABS_AU = "convert_abs_au"
 OPERATION_INTERPOLATE = "interpolate"
@@ -452,6 +453,29 @@ def _baseline_als(y: np.ndarray, lam: float, p: float, n_iter: int = 10) -> np.n
     return z
 
 
+def _baseline_polynomial_fit_mask(
+    x: np.ndarray,
+    *,
+    x_fit_min: float | None,
+    x_fit_max: float | None,
+    x_fit_regions: Sequence[tuple[float, float]] | None,
+) -> np.ndarray:
+    """Points to use for polynomial baseline: union of closed intervals."""
+    if x_fit_regions is not None and len(x_fit_regions) > 0:
+        mask = np.zeros_like(x, dtype=bool)
+        for lo, hi in x_fit_regions:
+            a = float(min(lo, hi))
+            b = float(max(lo, hi))
+            mask |= (x >= a) & (x <= b)
+        return mask
+    mask = np.ones_like(x, dtype=bool)
+    if x_fit_min is not None:
+        mask &= x >= x_fit_min
+    if x_fit_max is not None:
+        mask &= x <= x_fit_max
+    return mask
+
+
 def op_baseline(
     x: np.ndarray,
     y: np.ndarray,
@@ -460,6 +484,7 @@ def op_baseline(
     degree: int = 2,
     x_fit_min: float | None = None,
     x_fit_max: float | None = None,
+    x_fit_regions: Sequence[tuple[float, float]] | None = None,
     als_lambda: float = 1e4,
     als_p: float = 0.001,
     als_iterations: int = 10,
@@ -470,11 +495,12 @@ def op_baseline(
         raise SpectralPipelineError("Baseline correction needs at least two points.")
 
     if method == "polynomial":
-        mask = np.ones_like(x, dtype=bool)
-        if x_fit_min is not None:
-            mask &= x >= x_fit_min
-        if x_fit_max is not None:
-            mask &= x <= x_fit_max
+        mask = _baseline_polynomial_fit_mask(
+            x,
+            x_fit_min=x_fit_min,
+            x_fit_max=x_fit_max,
+            x_fit_regions=x_fit_regions,
+        )
         if int(np.sum(mask)) < degree + 1:
             raise SpectralPipelineError("Not enough points in fit range for polynomial degree.")
         coef = np.polyfit(x[mask], y[mask], degree)
@@ -494,6 +520,15 @@ def op_average(pairs: Sequence[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarr
     x, ys = resample_align(pairs)
     mean_y = np.mean(np.stack(ys, axis=0), axis=0)
     return x, mean_y
+
+
+def op_stddev(pairs: Sequence[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
+    """Aligned grid: population standard deviation of y across spectra at each x (ddof=0)."""
+    if len(pairs) < 2:
+        raise SpectralPipelineError("StdDev requires at least two spectra.")
+    x, ys = resample_align(pairs)
+    std_y = np.std(np.stack(ys, axis=0), axis=0, ddof=0)
+    return x, std_y
 
 
 def op_average_one_or_many(pairs: Sequence[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
@@ -519,7 +554,8 @@ def run_convert_abs_au_step(
     zf: zipfile.ZipFile,
     steps: Sequence[PipelineStep],
     *,
-    model_path: str,
+    model_path: str = "",
+    use_protein_library: bool = True,
     water_csv_path: str,
     water_x_col: str,
     water_y_col: str,
@@ -535,11 +571,16 @@ def run_convert_abs_au_step(
     scaling by default: ``/ (1e-3 * fitted_cf)`` and ``/ pathlength_um`` so spectra match
     “100 % concentration” at 1 µm pathlength for linear Beer–Lambert-style scaling.
 
+    If *use_protein_library* is false, the library term is omitted from alignment and the
+    forward model uses water (and buffer) only; §7 scaling is applied to the corrected
+    differential spectrum.
+
     *dataset_fit_params* maps dataset folder name to keys: concentration, displacement,
     conc_range_percent, displ_range_percent, cf_iterations, df_iterations.
     """
     from .abs_au_convert import (
         AbsAuConvertError,
+        abs_au_normalize_corrected_differential,
         absolute_absorbance_sample,
         align_for_abs_au_fit,
         grid_search_cf_df,
@@ -548,7 +589,15 @@ def run_convert_abs_au_step(
         normalize_abs_au_redshift_section7,
     )
 
-    x_lib, y_lib = load_model_rp_json(model_path)
+    x_lib: np.ndarray | None
+    y_lib: np.ndarray | None
+    if use_protein_library:
+        mp = (model_path or "").strip()
+        if not mp:
+            raise SpectralPipelineError("Convert to Abs AU: protein model is enabled but no model path was given.")
+        x_lib, y_lib = load_model_rp_json(mp)
+    else:
+        x_lib, y_lib = None, None
     x_wat, y_wat = load_water_coeff_csv(water_csv_path, water_x_col, water_y_col)
     x_ww, y_ww = load_xy_for_ref(ww_ref, zf, steps)
     x_bw = y_bw = None
@@ -580,12 +629,13 @@ def run_convert_abs_au_step(
                     y_sb,
                     x_ww,
                     y_ww,
-                    x_lib,
-                    y_lib,
                     x_wat,
                     y_wat,
+                    x_lib,
+                    y_lib,
                     x_bw,
                     y_bw,
+                    use_protein_library=use_protein_library,
                 )
             except AbsAuConvertError as e:
                 raise SpectralPipelineError(str(e)) from e
@@ -603,17 +653,28 @@ def run_convert_abs_au_step(
                 df_iterations=n_df,
                 bw_ww_corr=bw_corr,
             )
-            y_abs = absolute_absorbance_sample(
-                lib_y, pathlength_um=pathlength_um, cf=best_cf
-            )
-            y_abs = normalize_abs_au_redshift_section7(
-                y_abs,
-                concentration_best=best_cf,
-                pathlength_um=pathlength_um,
-                normalize_to_concentration=normalize_abs_au_to_concentration,
-                normalize_to_1um_pathlength=normalize_abs_au_to_1um_pathlength,
-            )
-            out_labels.append(f"{folder} / {ref.legend_label} — Abs AU")
+            if use_protein_library:
+                y_abs = absolute_absorbance_sample(
+                    lib_y, pathlength_um=pathlength_um, cf=best_cf
+                )
+                y_abs = normalize_abs_au_redshift_section7(
+                    y_abs,
+                    concentration_best=best_cf,
+                    pathlength_um=pathlength_um,
+                    normalize_to_concentration=normalize_abs_au_to_concentration,
+                    normalize_to_1um_pathlength=normalize_abs_au_to_1um_pathlength,
+                )
+                suffix = " — Abs AU"
+            else:
+                y_abs = abs_au_normalize_corrected_differential(
+                    sb_corr,
+                    concentration_best=best_cf,
+                    pathlength_um=pathlength_um,
+                    normalize_to_concentration=normalize_abs_au_to_concentration,
+                    normalize_to_1um_pathlength=normalize_abs_au_to_1um_pathlength,
+                )
+                suffix = " — Abs AU (no protein model)"
+            out_labels.append(f"{folder} / {ref.legend_label}{suffix}")
             out_series.append((x_a, y_abs))
             fit_details.append(
                 {
@@ -624,6 +685,7 @@ def run_convert_abs_au_step(
                     "ssd": best_ssd,
                     "normalize_to_concentration": normalize_abs_au_to_concentration,
                     "normalize_to_1um_pathlength": normalize_abs_au_to_1um_pathlength,
+                    "use_protein_library": use_protein_library,
                 }
             )
 
@@ -800,6 +862,15 @@ def run_average_step(
     return op_average(pairs)
 
 
+def run_stddev_step(
+    refs: Sequence[SpectrumRef],
+    zf: zipfile.ZipFile,
+    steps: Sequence[PipelineStep],
+) -> tuple[np.ndarray, np.ndarray]:
+    pairs = [load_xy_for_ref(r, zf, steps) for r in refs]
+    return op_stddev(pairs)
+
+
 def run_smooth_step(
     ref: SpectrumRef,
     zf: zipfile.ZipFile,
@@ -859,6 +930,19 @@ def run_normalize_step(
     )
 
 
+def _parse_baseline_fit_regions(params: dict[str, Any]) -> list[tuple[float, float]] | None:
+    raw = params.get("x_fit_regions")
+    if raw is None:
+        return None
+    out: list[tuple[float, float]] = []
+    for pair in raw:
+        if pair is None:
+            continue
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+            out.append((float(pair[0]), float(pair[1])))
+    return out
+
+
 def run_baseline_step(
     ref: SpectrumRef,
     zf: zipfile.ZipFile,
@@ -869,6 +953,9 @@ def run_baseline_step(
     method = str(params.get("method", "polynomial"))
     xm = params.get("x_fit_min")
     xM = params.get("x_fit_max")
+    regions = _parse_baseline_fit_regions(params)
+    if regions is not None and len(regions) == 0:
+        regions = None
     return op_baseline(
         x,
         y,
@@ -876,6 +963,7 @@ def run_baseline_step(
         degree=int(params.get("degree", 2)),
         x_fit_min=float(xm) if xm is not None else None,
         x_fit_max=float(xM) if xM is not None else None,
+        x_fit_regions=regions,
         als_lambda=float(params.get("als_lambda", 1e4)),
         als_p=float(params.get("als_p", 0.001)),
         als_iterations=int(params.get("als_iterations", 10)),

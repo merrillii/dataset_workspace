@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import zipfile
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,16 @@ import numpy as np
 # PySide6 must initialize before matplotlib's Qt backend (FigureCanvasQTAgg) or Windows can
 # raise ImportError: DLL load failed while importing QtCore (wrong DLL init order).
 from PySide6.QtCore import QPoint, Qt, QSettings, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QScreen, QShowEvent
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QBrush,
+    QColor,
+    QGuiApplication,
+    QPalette,
+    QScreen,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -33,14 +43,10 @@ from PySide6.QtWidgets import (
 
 import matplotlib as mpl
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
+from matplotlib.colors import to_rgba
 from matplotlib.figure import Figure
 
-from .h5_large_reader import (
-    H5LargeReadError,
-    PLOT_X_FIELD,
-    PLOT_Y_FIELD,
-    read_plot_xy_from_zip_member,
-)
+from .h5_large_reader import H5LargeReadError, read_plot_xy_from_zip_member
 from .metric_dialogs import AucRangeDialog, MetricResultsDialog
 from .model_spectrum_dialogs import ManageModelSpectraDialog
 from .spectral_dialogs import (
@@ -61,6 +67,7 @@ from .spectral_pipeline import (
     OPERATION_ABS,
     OPERATION_AVERAGE,
     OPERATION_AVERAGE_REPLICATES,
+    OPERATION_STDDEV,
     OPERATION_BASELINE,
     OPERATION_DERIVATIVE,
     OPERATION_DIVIDE_TWO,
@@ -83,6 +90,7 @@ from .spectral_pipeline import (
     run_convert_abs_au_step,
     run_abs_step,
     run_average_step,
+    run_stddev_step,
     run_baseline_step,
     run_crop_step,
     run_interpolate_step,
@@ -106,9 +114,15 @@ ROLE_OPERAND_SERIES_INDEX = Qt.ItemDataRole.UserRole + 5
 
 logger = logging.getLogger(__name__)
 
+PLOT_X_AXIS_LABEL = "Wavenumbers (cm-1)"
+PLOT_Y_AXIS_LABEL_DIFF = "diff-AU"
+PLOT_Y_AXIS_LABEL_ABS = "Abs AU"
+
 _RECENT_FILES_MAX = 4
 _SETTINGS_RECENT_GROUP = "MainWindow"
 _SETTINGS_RECENT_KEY = "recentZip{}"
+# Cap in-memory plot curves so opening huge archives cannot grow RAM without bound.
+_PLOT_XY_CACHE_MAX_MEMBERS = 512
 
 
 def _check_state_to_int(state: Qt.CheckState) -> int:
@@ -125,10 +139,17 @@ class MainWindow(QMainWindow):
 
         self._archive_path: Path | None = None
         self._catalog: AggregateArchive | None = None
+        # Stable dataset (color-key) → matplotlib color; survives across breadcrumb steps.
+        self._dataset_plot_colors: dict[str, object] = {}
         self._pipeline = PipelineState()
         # Check states for the full archive tree (Original step); restored when returning to Original.
         self._original_tree_check_state: dict[str, int] = {}
         self._placement_checked = False
+        # Replicate x/y keyed by zip inner path; avoids re-extracting HDF5 on every tree toggle.
+        self._plot_xy_cache_by_member: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = (
+            OrderedDict()
+        )
+        self._plot_xy_cache_archive_key: tuple[str, int] | None = None
 
         self._plot_timer = QTimer(self)
         self._plot_timer.setSingleShot(True)
@@ -285,6 +306,9 @@ class MainWindow(QMainWindow):
         self._act_average = QAction("&Average…", self)
         self._act_average.triggered.connect(self._on_tool_average)
         tools_menu.addAction(self._act_average)
+        self._act_stddev = QAction("Std&Dev…", self)
+        self._act_stddev.triggered.connect(self._on_tool_stddev)
+        tools_menu.addAction(self._act_stddev)
         self._act_average_replicates = QAction("Average &Replicates…", self)
         self._act_average_replicates.triggered.connect(self._on_tool_average_replicates)
         tools_menu.addAction(self._act_average_replicates)
@@ -430,6 +454,7 @@ class MainWindow(QMainWindow):
 
         self._archive_path = path
         self._catalog = catalog
+        self._dataset_plot_colors.clear()
         self._original_tree_check_state.clear()
         self._pipeline.reset_to_original()
         self._rebuild_breadcrumbs()
@@ -438,13 +463,14 @@ class MainWindow(QMainWindow):
         if remember_recent:
             self._push_recent_file(path)
             self._refresh_recent_menu_actions()
+        self._save_last_workspace_directory(path)
         return True
 
     def _on_open_archive(self) -> None:
         path_str, _ = QFileDialog.getOpenFileName(
             self,
             "Open aggregate zip",
-            "",
+            self._last_workspace_directory(),
             "Zip archives (*.zip);;All files (*.*)",
         )
         if not path_str:
@@ -517,6 +543,7 @@ class MainWindow(QMainWindow):
 
         self._archive_path = loaded.extracted_archive_path
         self._catalog = catalog
+        self._dataset_plot_colors.clear()
         self._pipeline = loaded.pipeline
         self._original_tree_check_state = dict(loaded.original_tree_check_state)
         self._rebuild_breadcrumbs()
@@ -1473,6 +1500,58 @@ class MainWindow(QMainWindow):
         self._plot_status.setText(f"Average: {len(refs)} spectra → {xa.size} points.")
         self._apply_plot_status_style()
 
+    def _on_tool_stddev(self) -> None:
+        if self._archive_path is None:
+            QMessageBox.information(self, "StdDev", "Open an archive first.")
+            return
+        if not self._prepare_tool_branch():
+            return
+        if self._pipeline.active_step.operation_id != OPERATION_ORIGINAL:
+            QMessageBox.information(
+                self,
+                "StdDev",
+                "StdDev from a processed step is not supported in this version; "
+                "select the Original step and check at least two replicates.",
+            )
+            return
+        refs = self._checked_zip_refs_from_tree()
+        if len(refs) < 2:
+            QMessageBox.warning(
+                self, "StdDev", "Select at least two checked replicates in the tree."
+            )
+            return
+        step = PipelineStep(
+            breadcrumb_label="StdDev",
+            operation_id=OPERATION_STDDEV,
+            params={},
+            input_refs=list(refs),
+        )
+        try:
+            with zipfile.ZipFile(self._archive_path, "r") as zf:
+                x, y = run_stddev_step(refs, zf, self._pipeline.steps)
+            step.cached_series = [(x, y)]
+            step.cached_series_labels = [f"Std dev of {len(refs)} spectra"]
+        except (SpectralPipelineError, H5LargeReadError) as e:
+            logger.warning("StdDev failed: %s", e)
+            QMessageBox.warning(self, "StdDev", str(e))
+            return
+        self._snapshot_archive_checks_if_on_original()
+        self._pipeline.append_step(step)
+        self._pipeline.active_step_index = len(self._pipeline.steps) - 1
+        xa = step.cached_series[0][0]
+        logger.info(
+            "StdDev: %d spectra, N=%d, x=[%.6g, %.6g]",
+            len(refs),
+            int(xa.size),
+            float(xa.min()),
+            float(xa.max()),
+        )
+        self._rebuild_breadcrumbs()
+        self._rebuild_tree()
+        self._schedule_refresh_plot()
+        self._plot_status.setText(f"StdDev: {len(refs)} spectra → {xa.size} points.")
+        self._apply_plot_status_style()
+
     def _on_tool_average_replicates(self) -> None:
         if self._archive_path is None:
             QMessageBox.information(
@@ -1612,7 +1691,8 @@ class MainWindow(QMainWindow):
             input_refs.extend(refs)
         params: dict = {
             "pathlength_um": dlg.pathlength_um,
-            "model_path": dlg.model_path,
+            "model_path": dlg.model_path if dlg.use_protein_model else "",
+            "use_protein_library": dlg.use_protein_model,
             "water_csv_path": dlg.water_csv_path,
             "water_x_col": dlg.water_x_column,
             "water_y_col": dlg.water_y_column,
@@ -1635,6 +1715,7 @@ class MainWindow(QMainWindow):
                     zf,
                     self._pipeline.steps,
                     model_path=dlg.model_path,
+                    use_protein_library=dlg.use_protein_model,
                     water_csv_path=dlg.water_csv_path,
                     water_x_col=dlg.water_x_column,
                     water_y_col=dlg.water_y_column,
@@ -1654,18 +1735,20 @@ class MainWindow(QMainWindow):
         self._pipeline.active_step_index = len(self._pipeline.steps) - 1
         xa = step.cached_series[0][0]
         logger.info(
-            "Convert to Abs AU: %d trace(s), N=%d, x=[%.6g, %.6g], pathlength_um=%.4g",
+            "Convert to Abs AU: %d trace(s), N=%d, x=[%.6g, %.6g], pathlength_um=%.4g, protein_model=%s",
             len(step.cached_series),
             int(xa.size),
             float(xa.min()),
             float(xa.max()),
             float(dlg.pathlength_um),
+            dlg.use_protein_model,
         )
         self._rebuild_breadcrumbs()
         self._rebuild_tree()
         self._schedule_refresh_plot()
+        mode = "protein+water" if dlg.use_protein_model else "water-only (no protein library)"
         self._plot_status.setText(
-            f"Abs AU: {len(step.cached_series)} traces, {xa.size} points "
+            f"Abs AU ({mode}): {len(step.cached_series)} traces, {xa.size} points "
             f"(norm: /(1e-3*cf), /pathlength um)."
         )
         self._apply_plot_status_style()
@@ -2169,6 +2252,38 @@ class MainWindow(QMainWindow):
         self._plot_timer.stop()
         self._plot_timer.start(80)
 
+    def _plot_xy_cache_identity(self) -> tuple[str, int] | None:
+        """(resolved path, mtime_ns) for the open archive; None if no file."""
+        if self._archive_path is None:
+            return None
+        try:
+            st = self._archive_path.stat()
+            return (str(self._archive_path.resolve()), int(st.st_mtime_ns))
+        except OSError:
+            return None
+
+    def _sync_plot_xy_cache_archive(self) -> None:
+        """Drop cached curves when the zip path or on-disk content changes."""
+        key = self._plot_xy_cache_identity()
+        if key != self._plot_xy_cache_archive_key:
+            self._plot_xy_cache_by_member.clear()
+            self._plot_xy_cache_archive_key = key
+
+    def _plot_xy_cache_get(self, inner_path: str) -> tuple[np.ndarray, np.ndarray] | None:
+        cached = self._plot_xy_cache_by_member.get(inner_path)
+        if cached is None:
+            return None
+        self._plot_xy_cache_by_member.move_to_end(inner_path)
+        return cached
+
+    def _plot_xy_cache_put(
+        self, inner_path: str, xy: tuple[np.ndarray, np.ndarray]
+    ) -> None:
+        self._plot_xy_cache_by_member[inner_path] = xy
+        self._plot_xy_cache_by_member.move_to_end(inner_path)
+        while len(self._plot_xy_cache_by_member) > _PLOT_XY_CACHE_MAX_MEMBERS:
+            self._plot_xy_cache_by_member.popitem(last=False)
+
     def _view_uses_full_scale(self) -> bool:
         return self._act_view_full_scale.isChecked()
 
@@ -2198,39 +2313,153 @@ class MainWindow(QMainWindow):
         path = item.data(0, ROLE_SLIM_H5_PATH)
         return str(path or "")
 
+    @staticmethod
+    def _plot_color_stem_from_label(raw: str) -> str:
+        """
+        Map a UI trace label to the stable dataset key used for colors.
+
+        Strips a leading ``minuend − …`` segment (Unicode minus U+2212, as in Subtract tools),
+        then takes the part before `` / `` when present (``folder / replicate``).
+        """
+        s = (raw or "").strip()
+        if not s:
+            return ""
+        if " − " in s:
+            s = s.split(" − ", 1)[0].strip()
+        if " / " in s:
+            s = s.split(" / ", 1)[0].strip()
+        return s
+
     def _plot_color_key_for_pipeline_series(
         self, step: PipelineStep, series_index: int, display_label: str
     ) -> str:
         """
-        Group traces by dataset folder when labels follow ``folder / replicate`` (zip refs).
-        Otherwise one key per display label so each trace keeps a distinct color.
+        Group traces by dataset folder. Uses ``input_refs[i]`` only when outputs match inputs
+        1:1 (e.g. Subtract from All); otherwise the display label (e.g. folder-only means).
         """
-        if 0 <= series_index < len(step.input_refs):
-            lab = (step.input_refs[series_index].legend_label or "").strip()
-            if " / " in lab:
-                return lab.split(" / ", 1)[0].strip()
-        dl = (display_label or "").strip()
-        if " / " in dl:
-            return dl.split(" / ", 1)[0].strip()
-        if dl:
-            return dl
+        n_series = len(step.cached_series)
+        aligned = len(step.input_refs) == n_series
+        if aligned and 0 <= series_index < len(step.input_refs):
+            lab = step.input_refs[series_index].legend_label or ""
+            stem = self._plot_color_stem_from_label(lab)
+            if stem:
+                return stem
+        stem = self._plot_color_stem_from_label(display_label)
+        if stem:
+            return stem
         return f"__series_{series_index}"
 
-    @staticmethod
-    def _color_map_for_ordered_keys(keys: list[str]) -> dict[str, object]:
-        """One axes cycle color per unique key (order of first appearance)."""
+    def _plot_palette_colors(self) -> list[object]:
         cyc = mpl.rcParams["axes.prop_cycle"]
         palette: list[object] = list(cyc.by_key()["color"])
-        if not palette:
-            palette = ["C0"]
-        out: dict[str, object] = {}
+        return palette if palette else ["C0"]
+
+    def _ensure_dataset_plot_colors(self, keys: list[str]) -> None:
+        """Assign cycle colors to new keys; keep existing assignments for this archive session."""
+        palette = self._plot_palette_colors()
         n = len(palette)
-        u = 0
         for k in keys:
-            if k not in out:
-                out[k] = palette[u % n]
-                u += 1
-        return out
+            if k not in self._dataset_plot_colors:
+                i = len(self._dataset_plot_colors)
+                self._dataset_plot_colors[k] = palette[i % n]
+
+    def _color_map_for_ordered_keys(self, keys: list[str]) -> dict[str, object]:
+        """Map each key to its persistent color (registering unseen keys in traversal order)."""
+        self._ensure_dataset_plot_colors(keys)
+        return {k: self._dataset_plot_colors[k] for k in keys}
+
+    def _default_tree_foreground_brush(self) -> QBrush:
+        return QBrush(self._tree.palette().color(QPalette.ColorRole.Text))
+
+    def _tree_brush_for_plot_color_key(self, key: str) -> QBrush:
+        """Brush matching the matplotlib color for *key*, or default text if unknown."""
+        raw = self._dataset_plot_colors.get(key)
+        if raw is None:
+            return self._default_tree_foreground_brush()
+        r, g, b, _a = to_rgba(raw, alpha=1.0)
+        return QBrush(
+            QColor(
+                int(round(r * 255)),
+                int(round(g * 255)),
+                int(round(b * 255)),
+            )
+        )
+
+    def _reset_tree_item_text_colors(self) -> None:
+        """Restore default text color for every item (e.g. no archive open)."""
+        root = self._tree.topLevelItem(0)
+        if root is None:
+            return
+        default_brush = self._default_tree_foreground_brush()
+
+        def walk(item: QTreeWidgetItem) -> None:
+            item.setForeground(0, default_brush)
+            for i in range(item.childCount()):
+                walk(item.child(i))
+
+        walk(root)
+
+    def _apply_tree_legend_text_colors_archive(
+        self, root: QTreeWidgetItem, default_brush: QBrush
+    ) -> None:
+        for i in range(root.childCount()):
+            child = root.child(i)
+            folder = child.data(0, ROLE_DATASET_FOLDER)
+            if isinstance(folder, str) and folder.strip():
+                key = folder.strip()
+                br = self._tree_brush_for_plot_color_key(key)
+                child.setForeground(0, br)
+                for j in range(child.childCount()):
+                    child.child(j).setForeground(0, br)
+            else:
+                child.setForeground(0, default_brush)
+                for j in range(child.childCount()):
+                    child.child(j).setForeground(0, default_brush)
+
+    def _apply_tree_legend_text_colors_operand(
+        self, root: QTreeWidgetItem, step: PipelineStep, default_brush: QBrush
+    ) -> None:
+        if not step.cached_series:
+            for i in range(root.childCount()):
+                root.child(i).setForeground(0, default_brush)
+            return
+        n = len(step.cached_series)
+        labs = step.cached_series_labels
+        if len(labs) != n:
+            labs = [f"{step.breadcrumb_label} ({i + 1})" for i in range(n)]
+        self._ensure_operand_checks(step)
+        for i in range(root.childCount()):
+            child = root.child(i)
+            idx = child.data(0, ROLE_OPERAND_SERIES_INDEX)
+            if not isinstance(idx, int) or not (0 <= idx < n):
+                child.setForeground(0, default_brush)
+                continue
+            if not step.operand_series_checked[idx]:
+                child.setForeground(0, default_brush)
+                continue
+            key = self._plot_color_key_for_pipeline_series(step, idx, labs[idx])
+            child.setForeground(0, self._tree_brush_for_plot_color_key(key))
+
+    def _apply_tree_legend_text_colors(self) -> None:
+        """Color tree labels to match plot traces (checked operands / visible archive keys)."""
+        root = self._tree.topLevelItem(0)
+        if root is None:
+            return
+        default_brush = self._default_tree_foreground_brush()
+        root.setForeground(0, default_brush)
+        if self._is_original_context():
+            self._apply_tree_legend_text_colors_archive(root, default_brush)
+        else:
+            self._apply_tree_legend_text_colors_operand(
+                root, self._pipeline.active_step, default_brush
+            )
+
+    def _finish_plot_refresh(self, *, update_tree_colors: bool) -> None:
+        if update_tree_colors and self._archive_path is not None and self._catalog is not None:
+            self._apply_tree_legend_text_colors()
+        elif update_tree_colors:
+            self._reset_tree_item_text_colors()
+        self._canvas.draw_idle()
 
     @staticmethod
     def _normalize_y_to_peak(y: np.ndarray) -> np.ndarray:
@@ -2243,10 +2472,23 @@ class MainWindow(QMainWindow):
             return ya
         return ya / peak
 
+    def _base_y_axis_label(self) -> str:
+        """Human-readable y quantity: archive / pre-convert steps use diff-AU; after Convert to Abs AU, Abs AU."""
+        if self._pipeline.active_step.operation_id == OPERATION_ORIGINAL:
+            return PLOT_Y_AXIS_LABEL_DIFF
+        idx = self._pipeline.active_step_index
+        if any(
+            s.operation_id == OPERATION_CONVERT_ABS_AU
+            for s in self._pipeline.steps[1 : idx + 1]
+        ):
+            return PLOT_Y_AXIS_LABEL_ABS
+        return PLOT_Y_AXIS_LABEL_DIFF
+
     def _ylabel_for_view(self) -> str:
+        base = self._base_y_axis_label()
         if self._view_uses_full_scale():
-            return f"{PLOT_Y_FIELD} (÷ peak)"
-        return PLOT_Y_FIELD
+            return f"{base} (÷ peak)"
+        return base
 
     def _should_plot_leaf(self, item: QTreeWidgetItem) -> bool:
         if item.checkState(0) != Qt.CheckState.Checked:
@@ -2279,8 +2521,11 @@ class MainWindow(QMainWindow):
     def _refresh_plot(self) -> None:
         self._ax.clear()
         if self._archive_path is None or self._catalog is None:
-            self._canvas.draw_idle()
+            self._sync_plot_xy_cache_archive()
+            self._finish_plot_refresh(update_tree_colors=True)
             return
+
+        self._sync_plot_xy_cache_archive()
 
         step = self._pipeline.active_step
         if step.operation_id != OPERATION_ORIGINAL:
@@ -2315,18 +2560,18 @@ class MainWindow(QMainWindow):
                 if plotted == 0:
                     self._plot_status.setText("No traces selected (check items in the tree).")
                     self._apply_plot_status_style(muted=True)
-                    self._canvas.draw_idle()
+                    self._finish_plot_refresh(update_tree_colors=True)
                     return
                 self._ax.legend(loc="best", fontsize="small")
-                self._ax.set_xlabel(PLOT_X_FIELD)
+                self._ax.set_xlabel(PLOT_X_AXIS_LABEL)
                 self._ax.set_ylabel(self._ylabel_for_view(), fontsize="small")
                 self._ax.relim()
                 self._ax.autoscale_view()
-                self._canvas.draw_idle()
+                self._finish_plot_refresh(update_tree_colors=True)
                 return
             self._plot_status.setText("This step has no cached output to plot.")
             self._apply_plot_status_style(error=True)
-            self._canvas.draw_idle()
+            self._finish_plot_refresh(update_tree_colors=True)
             return
 
         items = self._visible_replicate_items()
@@ -2346,7 +2591,12 @@ class MainWindow(QMainWindow):
                     inner_path = item.data(0, ROLE_SLIM_H5_PATH)
                     legend = item.data(0, ROLE_LEGEND_LABEL) or str(inner_path)
                     try:
-                        x, y = read_plot_xy_from_zip_member(zf, inner_path)
+                        cached_xy = self._plot_xy_cache_get(inner_path)
+                        if cached_xy is not None:
+                            x, y = cached_xy
+                        else:
+                            x, y = read_plot_xy_from_zip_member(zf, inner_path)
+                            self._plot_xy_cache_put(inner_path, (x, y))
                         y_plot = (
                             self._normalize_y_to_peak(y)
                             if self._view_uses_full_scale()
@@ -2379,25 +2629,25 @@ class MainWindow(QMainWindow):
         except zipfile.BadZipFile as e:
             self._plot_status.setText(f"Invalid zip: {e}")
             self._apply_plot_status_style(error=True)
-            self._canvas.draw_idle()
+            self._finish_plot_refresh(update_tree_colors=True)
             return
         except OSError as e:
             self._plot_status.setText(f"Could not open zip: {e}")
             self._apply_plot_status_style(error=True)
-            self._canvas.draw_idle()
+            self._finish_plot_refresh(update_tree_colors=True)
             return
 
         if self._ax.lines:
             self._ax.legend(loc="best", fontsize="small")
 
         if items:
-            self._ax.set_xlabel(PLOT_X_FIELD)
+            self._ax.set_xlabel(PLOT_X_AXIS_LABEL)
             self._ax.set_ylabel(self._ylabel_for_view(), fontsize="small")
         if plotted:
             self._ax.relim()
             self._ax.autoscale_view()
 
-        self._canvas.draw_idle()
+        self._finish_plot_refresh(update_tree_colors=True)
 
         if errors:
             msg = " · ".join(errors[:4])
@@ -2424,8 +2674,11 @@ class MainWindow(QMainWindow):
 
     def _on_plot_context_menu(self, pos: QPoint) -> None:
         menu = QMenu(self)
-        copy_act = QAction("Copy plot data (&Excel)…", self)
-        copy_act.setToolTip("Tab-separated text for pasting into Excel (all traces).")
+        copy_act = QAction("Copy to &Clipboard", self)
+        copy_act.setToolTip(
+            "All plotted series as tab-separated text (TSV). Paste into Excel with Ctrl+V."
+        )
+        copy_act.setStatusTip("Copy plot data as TSV for Excel.")
         copy_act.triggered.connect(self._copy_plot_data_to_clipboard)
         copy_act.setEnabled(bool(self._ax.get_lines()))
         menu.addAction(copy_act)
@@ -2461,8 +2714,8 @@ class MainWindow(QMainWindow):
         series = self._line_series_from_axes()
         if not series:
             return None
-        xk = self._sanitize_tsv_label(PLOT_X_FIELD)
-        yk = self._sanitize_tsv_label(PLOT_Y_FIELD)
+        xk = self._sanitize_tsv_label(PLOT_X_AXIS_LABEL)
+        yk = self._sanitize_tsv_label(self._ylabel_for_view())
         lines_out: list[str] = []
 
         if len(series) == 1:

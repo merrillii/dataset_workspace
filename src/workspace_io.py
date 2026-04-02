@@ -68,6 +68,7 @@ def save_workspace_bundle(
     pipeline: PipelineState,
     original_tree_check_state: dict[str, int],
     active_step_index: int | None = None,
+    find_peak_annotations: list[dict[str, Any]] | None = None,
 ) -> None:
     """Write a workspace zip: manifest.json, source.zip (byte copy of aggregate), optional arrays.npz."""
     ap = Path(archive_path).expanduser().resolve()
@@ -113,6 +114,8 @@ def save_workspace_bundle(
         "original_tree_check_state": {str(k): int(v) for k, v in original_tree_check_state.items()},
         "steps": step_manifests,
     }
+    if find_peak_annotations:
+        manifest["find_peak_annotations"] = find_peak_annotations
 
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -283,6 +286,15 @@ def load_workspace_bundle(src: Path) -> LoadedWorkspace:
             ots_raw = manifest.get("original_tree_check_state") or {}
             original_tree_check_state = {str(k): int(v) for k, v in ots_raw.items()}
 
+            fp_raw = manifest.get("find_peak_annotations")
+            find_peak_annotations: list[dict[str, Any]] | None
+            if isinstance(fp_raw, list) and fp_raw:
+                find_peak_annotations = [x for x in fp_raw if isinstance(x, dict)]
+                if not find_peak_annotations:
+                    find_peak_annotations = None
+            else:
+                find_peak_annotations = None
+
             pipeline = PipelineState(steps=steps, active_step_index=0)
             pipeline.active_step_index = active_step_index
 
@@ -291,6 +303,7 @@ def load_workspace_bundle(src: Path) -> LoadedWorkspace:
                 pipeline=pipeline,
                 original_tree_check_state=original_tree_check_state,
                 active_step_index=active_step_index,
+                find_peak_annotations=find_peak_annotations,
             )
     except zipfile.BadZipFile as e:
         raise WorkspaceIOError(f"Not a valid zip file: {e}") from e
@@ -304,3 +317,4 @@ class LoadedWorkspace:
     pipeline: PipelineState
     original_tree_check_state: dict[str, int]
     active_step_index: int
+    find_peak_annotations: list[dict[str, Any]] | None = None
